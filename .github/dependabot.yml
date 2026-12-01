@@ -25,6 +25,18 @@ updates:
       timezone: "Etc/UTC"
     open-pull-requests-limit: 0
 
+  # The agent image's CLIs (agent/package-lock.json). Node.js, gh and the
+  # Debian snapshot are pinned in the Dockerfile, where Dependabot does not
+  # look; README.md says how to move them.
+  - package-ecosystem: "npm"
+    directory: "/agent"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:45"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 0
+
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:

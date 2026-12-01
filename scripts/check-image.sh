@@ -2,7 +2,8 @@
 # Check a built image the way AgentCore Runtime will use it: the Seizu
 # conformance suite against a container with a fresh workspace volume, then
 # that the workspace survives the container being replaced (a stopped session
-# resuming), and that the server never logged the data it was sent.
+# resuming), and that the server never logged the data it was sent. An image
+# labelled as the agent variant also has its tools checked.
 #
 #   scripts/check-image.sh IMAGE [--skip-timeouts]
 set -euo pipefail
@@ -29,6 +30,8 @@ if [[ ! "$user" =~ ^[1-9][0-9]*(:[0-9]+)?$ ]]; then
 fi
 echo "ok    image runs as ${user}"
 
+variant="$(docker image inspect --format '{{index .Config.Labels "com.mappedsky.seizu.sandbox-variant"}}' "$image")"
+
 start() {
   docker run -d --name "$name" -p "127.0.0.1:${port}:8080" -v "${volume}:/mnt/workspace" "$image" >/dev/null
   for _ in $(seq 1 60); do
@@ -53,6 +56,9 @@ docker volume create "$volume" >/dev/null
 
 start
 python3 conformance/sandbox_image_conformance.py --url "$url" --require-exec "$@"
+if [[ "$variant" == "agent" ]]; then
+  python3 scripts/agent_tools_check.py --url "$url"
+fi
 python3 scripts/persistence_check.py write --url "$url"
 stop
 

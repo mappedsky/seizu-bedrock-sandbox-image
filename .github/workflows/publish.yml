@@ -1,8 +1,10 @@
 name: Publish
 
 # main publishes `edge` and `sha-<commit>`; a `v<semver>` tag publishes the
-# version tags and `latest`. Both platforms go into one image index, with
-# build provenance and an SBOM attached, and a signed GitHub attestation.
+# version tags and `latest`. Each target is its own image: `sandbox` as this
+# repository's name, `agent` with `-agent` appended. Both platforms go into one
+# image index, with build provenance and an SBOM attached, and a signed GitHub
+# attestation.
 on:
   push:
     branches:
@@ -19,9 +21,19 @@ concurrency:
 
 jobs:
   publish:
-    name: Build and publish to GitHub Container Registry
+    name: Build and publish ${{ matrix.target }} to GitHub Container Registry
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: sandbox
+            suffix: ""
+            description: A seizu-sandbox/1 image for Amazon Bedrock AgentCore Runtime
+          - target: agent
+            suffix: "-agent"
+            description: A seizu-sandbox/1 image for Amazon Bedrock AgentCore Runtime, with the tools Seizu's coding agent runs
     permissions:
       contents: read
       packages: write
@@ -51,21 +63,22 @@ jobs:
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=edge,branch=main
             type=sha,format=long
           labels: |
-            org.opencontainers.image.title=seizu-bedrock-sandbox-image
-            org.opencontainers.image.description=A seizu-sandbox/1 image for Amazon Bedrock AgentCore Runtime
+            org.opencontainers.image.title=seizu-bedrock-sandbox-image${{ matrix.suffix }}
+            org.opencontainers.image.description=${{ matrix.description }}
 
       - name: Build and publish image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          target: ${{ matrix.target }}
           platforms: linux/arm64,linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
@@ -76,6 +89,6 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ghcr.io/${{ github.repository }}
+          subject-name: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true

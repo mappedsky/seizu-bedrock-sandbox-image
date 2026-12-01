@@ -33,6 +33,36 @@ is returned, and top-level `await` works. Output written by subprocesses and C
 extensions is captured along with `print`. When a session is stopped at the end
 of a turn, its files persist and its interpreter does not.
 
+## The agent image
+
+Seizu's CVE remediation runs a coding agent (Claude Code or opencode) in a
+sandbox of its own, on a second AgentCore runtime with internet access and no
+workspace storage. That sandbox needs tools the chat sandbox does not, and its
+user cannot install them, so they come in a second image built from the same
+`Dockerfile`: the `agent` target, published as
+`ghcr.io/mappedsky/seizu-bedrock-sandbox-image-agent`. It is the chat image
+with these added:
+
+| Tool | Version | Pinned by |
+|---|---|---|
+| `git` | 2.47.3 | Exact version, from the Debian archive as of `DEBIAN_SNAPSHOT` (`snapshot.debian.org`) |
+| `gh` | 2.105.0 | Release tarball, SHA-256 |
+| Node.js and `npm` | 26.13.1 (LTS) | Release tarball, SHA-256 |
+| `uv` | 0.13.8 | Image digest, as in the chat image |
+| `claude` (Claude Code) | 2.1.330 | `agent/package-lock.json` integrity hashes |
+| `opencode` | 1.19.6 | `agent/package-lock.json` integrity hashes |
+
+The CLIs are root-owned and their self-updates are off
+(`DISABLE_AUTOUPDATER`, `OPENCODE_DISABLE_AUTOUPDATE`), so a session runs the
+versions the image was built with. Seizu's install step finds `gh` and the CLI
+already present and installs nothing, so `REMEDIATION_GH_VERSION` does not
+apply. The image is several times the chat image's size, almost all of it the
+two CLIs' native binaries.
+
+A repository whose tests need another toolchain (Go, a JDK, a different
+Python) needs it in the image too: build your own image `FROM` this one,
+pinned the same way, and run `scripts/check-image.sh` against it.
+
 ## Using it with Seizu
 
 AgentCore Runtime pulls images from Amazon ECR, so copy the `linux/arm64` image
@@ -53,8 +83,17 @@ SANDBOX_PROVIDER=bedrock
 SANDBOX_BEDROCK_IMAGE=123456789012.dkr.ecr.us-east-1.amazonaws.com/seizu-sandbox@sha256:...
 ```
 
+The agent image is copied the same way, from
+`ghcr.io/mappedsky/seizu-bedrock-sandbox-image-agent`, into its own repository:
+
+```
+SANDBOX_AGENT_SANDBOX_PROVIDER=bedrock
+SANDBOX_AGENT_BEDROCK_IMAGE=123456789012.dkr.ecr.us-east-1.amazonaws.com/seizu-sandbox-agent@sha256:...
+```
+
 The rest of the setup — execution role, network, storage mode, IAM — is in
-Seizu's sandbox installation docs. Two things from there matter when choosing
+Seizu's sandbox installation docs (and, for the agent, its CVE remediation
+docs). Two things from there matter when choosing
 an image:
 
 - **With `session` storage, changing the image erases every conversation's
@@ -82,6 +121,9 @@ gh attestation verify \
 | `0.1.0`, `0.1`, `latest` | A `v0.1.0` release tag |
 | `edge` | The latest commit on `main` |
 | `sha-<commit>` | Every commit on `main`, and every release |
+
+The agent image, `ghcr.io/mappedsky/seizu-bedrock-sandbox-image-agent`, takes
+the same tags from the same commits.
 
 ## Configuration
 
@@ -125,7 +167,12 @@ runs with.
   starts lazily on the first `run_python`.
 - **Every input is pinned:** the base image and uv by digest, Python packages
   by hash, GitHub Actions and pre-commit hooks by commit. Dependencies resolve
-  only to releases at least seven days old.
+  only to releases at least seven days old. The agent image adds release
+  tarballs by SHA-256, the CLIs by the lockfile's integrity hashes, and git from
+  a dated Debian snapshot at an exact version.
+- **The agent image runs third-party code at build time.** `npm ci` runs the
+  CLIs' install scripts, which copy each package's native binary into place;
+  they run in the build only, from the locked packages.
 
 Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
@@ -137,6 +184,7 @@ Needs [uv](https://docs.astral.sh/uv/) and Docker.
 make test     # unit tests, including the Seizu conformance checker against an in-process server
 make lint     # pre-commit: ruff, mypy, shellcheck, actionlint, zizmor
 make check    # build the image for this machine and check it (conformance, persistence, logs)
+make check-agent  # the same for the agent image, plus its tools, run through exec
 ```
 
 `make check` runs the image with a fresh Docker volume at `/mnt/workspace`, runs
@@ -154,6 +202,19 @@ make test check
 
 **Adding a library.** Add it to the `sandbox` group in `pyproject.toml`, run
 `uv lock`, and add it to the import check in the `Dockerfile`.
+
+**Updating the agent image's tools.** Use releases at least seven days old.
+
+- *The CLIs:* change the versions in `agent/package.json`, then
+  `cd agent && npm install --package-lock-only --ignore-scripts`.
+- *Node.js or gh:* change the version in the URLs in the `Dockerfile`, and each
+  architecture's `--checksum` to the value in the release's `SHASUMS256.txt`
+  (Node.js) or `gh_<version>_checksums.txt` (gh).
+- *git:* move `DEBIAN_SNAPSHOT` to a newer timestamp, and the exact versions to
+  what that snapshot holds (`apt-cache policy git libatomic1` in a container
+  using it).
+
+Then `make check-agent`.
 
 **Releasing.** Tag a commit on `main` as `v<major>.<minor>.<patch>`; the
 `Publish` workflow builds and publishes it.
