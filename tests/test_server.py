@@ -24,6 +24,7 @@ def test_passes_the_seizu_conformance_checker(running: Running) -> None:
         running.url,
         home=str(running.config.home),
         workspace=os.path.realpath(running.config.workspace),
+        require_exec=True,
         out=out,
     )
     assert passed, out.getvalue()
@@ -131,6 +132,167 @@ def test_bash_sees_home_and_not_server_settings(running: Running, monkeypatch: p
     monkeypatch.setenv("SEIZU_SANDBOX_PORT", "1234")
     out = running.result("run_bash", {"command": 'echo "$HOME"; env | grep -c ^SEIZU_SANDBOX_ || true'})
     assert out["stdout"].splitlines() == [str(running.config.home), "0"]
+
+
+# -- exec ---------------------------------------------------------------------------------
+
+
+def _exec(running: Running, command_id: str, command: str, **args: Any) -> None:
+    started = running.result("exec_start", {"id": command_id, "command": command, **args})
+    assert started == {"started": True}
+
+
+def _drain(running: Running, command_id: str, *, limit: float = 30) -> tuple[bytes, int | None, int]:
+    output, offset, reads = b"", 0, 0
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        result = running.result("exec_read", {"id": command_id, "offset": offset, "wait_seconds": 5})
+        output += base64.b64decode(result["output_b64"])
+        offset, reads = result["next_offset"], reads + 1
+        if result["done"]:
+            return output, result["exit_code"], reads
+    raise AssertionError(f"{command_id} never finished")
+
+
+def test_exec_background_job_does_not_hold_the_command(running: Running) -> None:
+    started = time.monotonic()
+    _exec(running, "bg", "sleep 30 & echo started")
+    output, exit_code, _ = _drain(running, "bg")
+    assert (output, exit_code) == (b"started\n", 0)
+    assert time.monotonic() - started < 10
+
+
+def test_exec_kill_kills_the_whole_group(running: Running, tmp_path: Path) -> None:
+    flag = tmp_path / "survived"
+    _exec(running, "grp", f"(sleep 3; touch {flag}) & sleep 30")
+    assert running.result("exec_kill", {"id": "grp"}) == {"killed": True}
+    time.sleep(4)
+    assert not flag.exists()
+    assert running.result("exec_kill", {"id": "grp"}) == {"killed": False}
+
+
+def test_exec_a_signal_is_a_failing_exit(running: Running) -> None:
+    _exec(running, "sig", "kill -9 $$")
+    _, exit_code, _ = _drain(running, "sig")
+    assert exit_code is not None and exit_code != 0
+
+
+def test_exec_output_is_bounded_and_says_so(start: Callable[..., Running]) -> None:
+    running = start(max_exec_output_bytes=1000)
+    _exec(running, "big", "head -c 100000 /dev/zero | tr '\\0' x")
+    output, _, _ = _drain(running, "big")
+    assert output.startswith(b"x" * 1000) and b"99000 more bytes not shown" in output
+    assert len(output) < 1100
+
+
+def test_exec_reads_are_chunked(start: Callable[..., Running]) -> None:
+    running = start(max_output_bytes=10)
+    _exec(running, "chunks", "printf '%050d' 0")
+    output, _, reads = _drain(running, "chunks")
+    assert output == b"0" * 50 and reads >= 5
+
+
+def test_exec_output_lives_outside_the_workspace_and_goes_with_kill(running: Running) -> None:
+    _exec(running, "out", "echo hi")
+    _drain(running, "out")
+    path = running.config.exec_dir / "out.out"
+    assert path.exists() and not list(running.config.workspace.iterdir())
+    assert running.config.exec_dir.stat().st_mode & 0o777 == 0o700
+    assert path.stat().st_mode & 0o777 == 0o600
+    running.result("exec_kill", {"id": "out"})
+    assert not path.exists()
+    assert running.call("exec_read", {"id": "out", "offset": 0})["error"]["code"] == "not_found"
+
+
+def test_exec_runs_in_cwd_with_home_and_not_server_settings(running: Running, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SEIZU_SANDBOX_PORT", "1234")
+    (running.config.workspace / "sub").mkdir()
+    _exec(running, "env", 'pwd -P; echo "$HOME"; env | grep -c ^SEIZU_SANDBOX_ || true', cwd="sub")
+    output, _, _ = _drain(running, "env")
+    assert output.decode().splitlines() == [
+        os.path.realpath(running.config.workspace / "sub"),
+        str(running.config.home),
+        "0",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("args", "code"),
+    [
+        ({"id": "bad id", "command": "true"}, "invalid_args"),
+        ({"id": "x" * 65, "command": "true"}, "invalid_args"),
+        ({"id": "a", "command": 1}, "invalid_args"),
+        ({"id": "a", "command": "true", "env": []}, "invalid_args"),
+        ({"id": "a", "command": "true", "env": {"BAD=NAME": "v"}}, "invalid_args"),
+        ({"id": "a", "command": "true", "env": {"OK": 1}}, "invalid_args"),
+        ({"id": "a", "command": "true", "cwd": "/does/not/exist"}, "not_found"),
+    ],
+)
+def test_exec_start_rejects_malformed_args(running: Running, args: dict[str, Any], code: str) -> None:
+    assert running.call("exec_start", args)["error"]["code"] == code
+
+
+def test_exec_env_values_are_never_echoed_in_errors(running: Running) -> None:
+    sentinel = "ghp_should_never_appear"
+    response = running.call("exec_start", {"id": "a", "command": "true", "env": {"TOKEN": sentinel + "\0"}})
+    assert response["error"]["code"] == "invalid_args"
+    assert sentinel not in json.dumps(response)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [{"offset": -1}, {"offset": 1.5}, {"offset": True}, {"wait_seconds": -1}, {"offset": 10_000}],
+)
+def test_exec_read_rejects_malformed_args(running: Running, args: dict[str, Any]) -> None:
+    _exec(running, "r", "true")
+    _drain(running, "r")
+    assert running.call("exec_read", {"id": "r", "offset": 0, **args})["error"]["code"] == "invalid_args"
+
+
+def test_exec_read_waits_no_longer_than_its_timeout(running: Running) -> None:
+    _exec(running, "slow", "sleep 30")
+    started = time.monotonic()
+    result = running.result("exec_read", {"id": "slow", "offset": 0, "wait_seconds": 60}, timeout_seconds=1)
+    assert result["done"] is False and time.monotonic() - started < 5
+    running.result("exec_kill", {"id": "slow"})
+
+
+def test_exec_commands_held_are_bounded(start: Callable[..., Running]) -> None:
+    running = start(max_exec_commands=2)
+    _exec(running, "one", "true")
+    _exec(running, "two", "true")
+    assert running.call("exec_start", {"id": "three", "command": "true"})["error"]["code"] == "invalid_args"
+    running.result("exec_kill", {"id": "one"})
+    _exec(running, "three", "true")
+
+
+def test_exec_ping_is_busy_while_a_command_runs(running: Running) -> None:
+    idle = running.ping()
+    _exec(running, "busy", "sleep 30")
+    busy = running.ping()
+    assert busy["status"] == "HealthyBusy" and busy["time_of_last_update"] >= idle["time_of_last_update"]
+    running.result("exec_kill", {"id": "busy"})
+    assert running.ping()["status"] == "Healthy"
+
+
+def test_stopping_the_sandbox_kills_its_commands(running: Running, tmp_path: Path) -> None:
+    flag = tmp_path / "survived"
+    _exec(running, "orphan", f"sleep 3; touch {flag}")
+    running.sandbox.stop()
+    time.sleep(4)
+    assert not flag.exists()
+    assert running.ping()["status"] == "Healthy"
+
+
+def test_logs_never_carry_exec_env_commands_or_output(running: Running, caplog: pytest.LogCaptureFixture) -> None:
+    sentinel = "ghp_s3ntinel_token"
+    caplog.set_level("DEBUG")
+    _exec(running, "secret", 'echo "$GH_TOKEN"; echo s3ntinel-output', env={"GH_TOKEN": sentinel})
+    output, _, _ = _drain(running, "secret")
+    assert sentinel.encode() in output
+    running.result("exec_kill", {"id": "secret"})
+    assert "op=exec_start outcome=ok" in caplog.text
+    assert sentinel not in caplog.text and "s3ntinel-output" not in caplog.text
 
 
 # -- files ------------------------------------------------------------------------------------

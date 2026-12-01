@@ -52,7 +52,7 @@ stop() {
 docker volume create "$volume" >/dev/null
 
 start
-python3 conformance/sandbox_image_conformance.py --url "$url" "$@"
+python3 conformance/sandbox_image_conformance.py --url "$url" --require-exec "$@"
 python3 scripts/persistence_check.py write --url "$url"
 stop
 

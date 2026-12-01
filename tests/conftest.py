@@ -56,6 +56,7 @@ def layout(root: Path) -> Config:
         host="127.0.0.1",
         port=0,
         mountinfo=mountinfo,
+        exec_dir=root / "exec",
     )
 
 
@@ -75,7 +76,7 @@ def start(tmp_path: Path) -> Iterator[Callable[..., Running]]:
     for server, sandbox in started:
         server.shutdown()
         server.server_close()
-        sandbox.kernel.stop()
+        sandbox.stop()
 
 
 @pytest.fixture

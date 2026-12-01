@@ -10,7 +10,8 @@ writes (a user site directory, a module in the working directory, ``PYTHON*``
 variables) can change the server itself.
 
 Never log a request's arguments or a result: they carry the user's code, data
-and output. Log the operation, its outcome and how long it took.
+and output -- and an ``exec_start`` env carries credentials. Log the operation,
+its outcome and how long it took.
 """
 
 import base64
@@ -18,6 +19,7 @@ import binascii
 import json
 import logging
 import os
+import re
 import select
 import shutil
 import signal
@@ -39,6 +41,11 @@ KERNEL_PATH = Path(__file__).with_name("kernel.py")
 
 _DEFAULT_TIMEOUT_SECONDS = 60
 _DRAIN_GRACE_SECONDS = 1.0
+
+#: The optional features this image implements, as ``hello`` lists them.
+CAPABILITIES = ["exec"]
+_EXEC_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 logger = logging.getLogger("seizu_sandbox")
 
@@ -68,6 +75,11 @@ class Config:
     max_request_bytes: int = 96 << 20
     storage_semantics: str = ""
     mountinfo: Path = Path("/proc/self/mountinfo")
+    # Outside the workspace: command output is not the sandbox's files, and is
+    # gone with the session.
+    exec_dir: Path = Path("/tmp/seizu-exec")  # noqa: S108 -- per-session microVM, created 0700
+    max_exec_output_bytes: int = 256 << 20
+    max_exec_commands: int = 64
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -82,6 +94,9 @@ class Config:
             max_file_bytes=_env_int("SEIZU_SANDBOX_MAX_FILE_BYTES", base.max_file_bytes),
             max_request_bytes=_env_int("SEIZU_SANDBOX_MAX_REQUEST_BYTES", base.max_request_bytes),
             storage_semantics=os.environ.get("SEIZU_SANDBOX_STORAGE_SEMANTICS", "").strip().lower(),
+            exec_dir=Path(os.environ.get("SEIZU_SANDBOX_EXEC_DIR", str(base.exec_dir))),
+            max_exec_output_bytes=_env_int("SEIZU_SANDBOX_MAX_EXEC_OUTPUT_BYTES", base.max_exec_output_bytes),
+            max_exec_commands=_env_int("SEIZU_SANDBOX_MAX_EXEC_COMMANDS", base.max_exec_commands),
         )
 
     def child_env(self) -> dict[str, str]:
@@ -169,6 +184,153 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
     except ProcessLookupError:
         pass
     proc.wait()
+
+
+# -- long-running commands (exec) ----------------------------------------------------
+
+
+class ExecCommand:
+    """One ``exec_start`` command: its process group, and the file its output is kept in.
+
+    A pump thread copies the command's merged stdout and stderr into the file,
+    keeping at most ``cap`` bytes; a waiter thread records the exit. The command
+    is finished once it has exited and its output has reached end of file -- or,
+    when a background job it left behind holds the pipe open, ``grace`` seconds
+    after the exit. Its output is then frozen at what has arrived, so ``done``
+    can be reported against a length that no longer moves.
+    """
+
+    def __init__(self, proc: subprocess.Popen[bytes], path: Path, fd: int, *, cap: int, grace: float) -> None:
+        self.proc = proc
+        self.path = path
+        self._fd = fd
+        self._cap = cap
+        self._grace = grace
+        self._cond = threading.Condition()
+        self._size = 0
+        self._dropped = 0
+        self._eof = False
+        self._exited_at: float | None = None
+        self._final: int | None = None
+        self._released = False
+        threading.Thread(target=self._pump, daemon=True).start()
+        threading.Thread(target=self._wait, daemon=True).start()
+
+    def _write(self, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(self._fd, view) :]
+        self._size += len(data)
+
+    def _pump(self) -> None:
+        stream: Any = self.proc.stdout  # a BufferedReader: read1 returns what has arrived
+        try:
+            while stream is not None and (chunk := stream.read1(65536)):
+                with self._cond:
+                    if self._final is not None or self._released:
+                        continue  # frozen: keep draining, so a background job never blocks on the pipe
+                    kept = chunk[: max(self._cap - self._size, 0)]
+                    if kept:
+                        self._write(kept)
+                    self._dropped += len(chunk) - len(kept)
+                    self._cond.notify_all()
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self._cond:
+                self._eof = True
+                self._cond.notify_all()
+
+    def _wait(self) -> None:
+        self.proc.wait()
+        with self._cond:
+            self._exited_at = time.monotonic()
+            self._cond.notify_all()
+
+    def _finished(self, now: float) -> bool:
+        return self._exited_at is not None and (self._eof or now - self._exited_at >= self._grace)
+
+    def _freeze(self) -> None:
+        if self._final is None and not self._released:
+            if self._dropped:
+                self._write(f"\n[... {self._dropped} more bytes not shown]\n".encode())
+            self._final = self._size
+
+    def running(self) -> bool:
+        return self.proc.poll() is None
+
+    def read(self, offset: int, wait_seconds: float, deadline: float, max_bytes: int) -> dict[str, Any]:
+        until = min(time.monotonic() + wait_seconds, deadline)
+        with self._cond:
+            while True:
+                now = time.monotonic()
+                if self._finished(now):
+                    self._freeze()
+                    break
+                if self._size > offset or now >= until:
+                    break
+                timeout = until - now
+                if self._exited_at is not None:
+                    timeout = min(timeout, max(self._exited_at + self._grace - now, 0.01))
+                self._cond.wait(timeout)
+            if self._released:
+                raise OpError("not_found", "the command was killed")
+            limit = self._final if self._final is not None else self._size
+            final = self._final
+        if offset > limit:
+            raise OpError("invalid_args", f"offset {offset} is past the {limit} bytes of output")
+        with self.path.open("rb") as handle:
+            handle.seek(offset)
+            data = handle.read(min(max_bytes, limit - offset))
+        next_offset = offset + len(data)
+        done = final is not None and next_offset >= final
+        return {
+            "output_b64": base64.b64encode(data).decode(),
+            "next_offset": next_offset,
+            "done": done,
+            "exit_code": self.proc.returncode if done else None,
+        }
+
+    def kill(self) -> bool:
+        """Kill the process group if it is still running, and release the output."""
+        was_running = self.running()
+        if was_running:
+            _kill_group(self.proc)
+        with self._cond:
+            self._released = True
+            os.close(self._fd)
+            self._cond.notify_all()
+        self.path.unlink(missing_ok=True)
+        return was_running
+
+
+def _exec_id(args: dict[str, Any]) -> str:
+    command_id = _arg(args, "id")
+    if not _EXEC_ID_RE.match(command_id):
+        raise OpError("invalid_args", "'id' must be 1-64 letters, digits, '_' or '-'")
+    return command_id
+
+
+def _exec_env(args: dict[str, Any]) -> dict[str, str]:
+    """The ``env`` argument, validated without ever echoing a value: it carries credentials."""
+    env = args.get("env")
+    if env is None:
+        return {}
+    if not isinstance(env, dict):
+        raise OpError("invalid_args", "'env' must be an object")
+    for name, value in env.items():
+        if not isinstance(name, str) or not _ENV_NAME_RE.match(name):
+            raise OpError("invalid_args", "'env' names must be shell variable names")
+        if not isinstance(value, str) or "\0" in value:
+            raise OpError("invalid_args", f"'env' value for {name} must be a string without NUL")
+    return dict(env)
+
+
+def _non_negative(args: dict[str, Any], name: str) -> int | float:
+    value = args.get(name, 0)
+    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+        raise OpError("invalid_args", f"{name!r} must be a non-negative number")
+    return value
 
 
 # -- the interpreter ---------------------------------------------------------------
@@ -278,9 +440,25 @@ def _optional_arg(args: dict[str, Any], name: str) -> str | None:
 class Sandbox:
     config: Config
     kernel: PythonKernel = field(init=False)
+    _execs: dict[str, ExecCommand] = field(init=False, default_factory=dict)
+    _exec_lock: threading.Lock = field(init=False, default_factory=threading.Lock)
 
     def __post_init__(self) -> None:
         self.kernel = PythonKernel(self.config)
+
+    def commands_running(self) -> bool:
+        """Whether any ``exec`` command is still running (``/ping`` is busy while one is)."""
+        with self._exec_lock:
+            return any(command.running() for command in self._execs.values())
+
+    def stop(self) -> None:
+        """Kill the interpreter and every ``exec`` command."""
+        self.kernel.stop()
+        with self._exec_lock:
+            commands = list(self._execs.values())
+            self._execs.clear()
+        for command in commands:
+            command.kill()
 
     def path(self, raw: str) -> Path:
         path = Path(raw)
@@ -313,7 +491,7 @@ class Sandbox:
             logger.warning("the sandbox marker is not valid JSON; reporting no marker")
         return {
             "protocol_versions": PROTOCOL_VERSIONS,
-            "capabilities": [],
+            "capabilities": CAPABILITIES,
             "home": str(self.config.home),
             "storage_semantics": storage_semantics(self.config),
             "marker": marker,
@@ -418,6 +596,66 @@ class Sandbox:
             raise OpError("internal", "could not remove " + "; ".join(failures))
         return {"removed": removed}
 
+    def exec_start(self, args: dict[str, Any], deadline: float) -> dict[str, Any]:
+        command_id = _exec_id(args)
+        command = _arg(args, "command")
+        cwd_arg = _optional_arg(args, "cwd")
+        env = _exec_env(args)
+        cwd = self.path(cwd_arg) if cwd_arg else self.config.home
+        if not cwd.is_dir():
+            raise OpError("not_found", f"{cwd} is not a directory")
+        with self._exec_lock:
+            if command_id in self._execs:
+                return {"started": False}
+            if len(self._execs) >= self.config.max_exec_commands:
+                raise OpError(
+                    "invalid_args",
+                    f"{len(self._execs)} commands are already held; release finished ones with exec_kill",
+                )
+            self.config.exec_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = self.config.exec_dir / f"{command_id}.out"
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+            try:
+                proc = subprocess.Popen(  # noqa: S603 -- running the caller's command is the point
+                    ["/bin/bash", "-c", command],
+                    cwd=cwd,
+                    # Only this process tree sees env; nothing here keeps it.
+                    env={**self.config.child_env(), **env},
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except BaseException:
+                os.close(fd)
+                path.unlink(missing_ok=True)
+                raise
+            self._execs[command_id] = ExecCommand(
+                proc, path, fd, cap=self.config.max_exec_output_bytes, grace=_DRAIN_GRACE_SECONDS
+            )
+        return {"started": True}
+
+    def _command(self, args: dict[str, Any]) -> ExecCommand:
+        command_id = _exec_id(args)
+        with self._exec_lock:
+            command = self._execs.get(command_id)
+        if command is None:
+            raise OpError("not_found", f"no command {command_id}")
+        return command
+
+    def exec_read(self, args: dict[str, Any], deadline: float) -> dict[str, Any]:
+        offset = _non_negative(args, "offset")
+        if not isinstance(offset, int):
+            raise OpError("invalid_args", "'offset' must be an integer")
+        wait_seconds = _non_negative(args, "wait_seconds")
+        return self._command(args).read(offset, wait_seconds, deadline, self.config.max_output_bytes)
+
+    def exec_kill(self, args: dict[str, Any], deadline: float) -> dict[str, Any]:
+        command_id = _exec_id(args)
+        with self._exec_lock:
+            command = self._execs.pop(command_id, None)
+        return {"killed": command.kill() if command is not None else False}
+
     def handlers(self) -> dict[str, Callable[[dict[str, Any], float], dict[str, Any]]]:
         return {
             "hello": self.hello,
@@ -427,6 +665,9 @@ class Sandbox:
             "write_file": self.write_file,
             "list_files": self.list_files,
             "wipe": self.wipe,
+            "exec_start": self.exec_start,
+            "exec_read": self.exec_read,
+            "exec_kill": self.exec_kill,
         }
 
     def dispatch(self, body: Any) -> dict[str, Any]:
@@ -471,28 +712,33 @@ class Sandbox:
 
 
 class Health:
-    """``/ping`` state: busy while any invocation is in flight."""
+    """``/ping`` state: busy while any invocation is in flight or ``also_busy()`` says so.
 
-    def __init__(self) -> None:
+    ``time_of_last_update`` moves only when the reported status changes.
+    """
+
+    def __init__(self, also_busy: Callable[[], bool] = lambda: False) -> None:
         self._lock = threading.Lock()
         self._busy = 0
+        self._also_busy = also_busy
+        self._status = "Healthy"
         self._changed = int(time.time())
 
     def enter(self) -> None:
         with self._lock:
             self._busy += 1
-            if self._busy == 1:
-                self._changed = int(time.time())
 
     def leave(self) -> None:
         with self._lock:
             self._busy -= 1
-            if self._busy == 0:
-                self._changed = int(time.time())
 
     def status(self) -> dict[str, Any]:
+        also_busy = self._also_busy()
         with self._lock:
-            return {"status": "HealthyBusy" if self._busy else "Healthy", "time_of_last_update": self._changed}
+            status = "HealthyBusy" if self._busy or also_busy else "Healthy"
+            if status != self._status:
+                self._status, self._changed = status, int(time.time())
+            return {"status": status, "time_of_last_update": self._changed}
 
 
 def make_handler(sandbox: Sandbox, health: Health) -> type[BaseHTTPRequestHandler]:
@@ -555,7 +801,7 @@ def make_handler(sandbox: Sandbox, health: Health) -> type[BaseHTTPRequestHandle
 
 def make_server(config: Config) -> tuple[ThreadingHTTPServer, Sandbox]:
     sandbox = Sandbox(config)
-    server = ThreadingHTTPServer((config.host, config.port), make_handler(sandbox, Health()))
+    server = ThreadingHTTPServer((config.host, config.port), make_handler(sandbox, Health(sandbox.commands_running)))
     server.daemon_threads = True
     return server, sandbox
 
@@ -574,7 +820,7 @@ def main() -> None:
     try:
         server.serve_forever()
     finally:
-        sandbox.kernel.stop()
+        sandbox.stop()
         server.server_close()
 
 

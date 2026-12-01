@@ -7,7 +7,9 @@ Seizu's `bedrock` sandbox provider (`SANDBOX_PROVIDER=bedrock`) runs each
 conversation's sandbox as one AgentCore Runtime session, and talks to the image
 inside it over the **`seizu-sandbox/1`** protocol: one JSON operation per
 `POST /invocations` request — run Python, run a shell command, read, write and
-list files. This repository is one implementation of that protocol. The
+list files — plus the optional `exec` capability: commands that outlive the
+request starting them, read back incrementally, each with an environment of its
+own. This repository is one implementation of that protocol. The
 protocol itself is defined in the Seizu repository
 (`docs/root/dev/sandbox-image-protocol.md`); `conformance/` holds the copy of its
 schema and checker this image is tested against.
@@ -23,6 +25,7 @@ schema and checker this image is tested against.
 | User | `1000:1000`, non-root |
 | `$HOME` | `/home/user`, a symlink to the workspace mount `/mnt/workspace`, so everything Seizu writes there persists between turns |
 | Server | `sandbox/server.py`, standard library only, on port 8080 |
+| Capabilities | `exec` (`exec_start`, `exec_read`, `exec_kill`) |
 
 Python runs in one persistent interpreter per session, as in a notebook:
 variables survive between calls within a turn, a trailing expression's `repr()`
@@ -92,6 +95,9 @@ operators who manage the runtime themselves, and for tests:
 | `SEIZU_SANDBOX_MAX_FILE_BYTES` | `67108864` | Largest file `read_file` returns |
 | `SEIZU_SANDBOX_MAX_REQUEST_BYTES` | `100663296` | Largest request body accepted |
 | `SEIZU_SANDBOX_PORT` | `8080` | Listening port. AgentCore Runtime requires 8080 |
+| `SEIZU_SANDBOX_EXEC_DIR` | `/tmp/seizu-exec` | Where `exec` command output is kept until `exec_kill`. Outside the workspace, so it never persists |
+| `SEIZU_SANDBOX_MAX_EXEC_OUTPUT_BYTES` | `268435456` | Output kept per `exec` command; the rest is counted, dropped, and noted at the end |
+| `SEIZU_SANDBOX_MAX_EXEC_COMMANDS` | `64` | `exec` commands held at once; `exec_kill` releases one |
 
 `SEIZU_SANDBOX_*` variables are removed from the environment sandboxed code
 runs with.
@@ -109,6 +115,11 @@ runs with.
   duration — never code, commands, file contents or output, since AgentCore
   sends container logs to CloudWatch. `scripts/check-image.sh` checks this
   against the built image.
+- **An `exec` env reaches one command.** Seizu passes a credential (a GitHub
+  token, say) to a single step through `exec_start`'s `env`. It is added to
+  that process's environment only, never logged, never written to disk, and
+  never echoed in an error; a later command, `run_bash` or `run_python` does not
+  see it. Its validation errors name the variable, never the value.
 - **Nothing secret or unique is generated at start-up.** AgentCore may restore
   one snapshot of a started container into every session, so the interpreter
   starts lazily on the first `run_python`.
