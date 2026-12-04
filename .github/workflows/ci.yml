@@ -58,11 +58,11 @@ jobs:
           uv sync --frozen
           uv run --frozen --no-sync pytest -v
 
-  # Build natively on each architecture and check the result as AgentCore
-  # Runtime will use it. linux/arm64 is the one the runtime runs; linux/amd64
-  # is published for running the image locally.
+  # Build each target natively on each architecture and check the result as
+  # AgentCore Runtime will use it. linux/arm64 is the one the runtime runs;
+  # linux/amd64 is published for running the images locally.
   image:
-    name: image (${{ matrix.platform }})
+    name: image (${{ matrix.target }}, ${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -70,6 +70,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        target: [sandbox, agent]
+        platform: [linux/arm64, linux/amd64]
         include:
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
@@ -81,7 +83,9 @@ jobs:
           persist-credentials: false
 
       - name: Build image
-        run: docker buildx build --load --tag seizu-sandbox:ci .
+        run: docker buildx build --load --target "$TARGET" --tag seizu-sandbox:ci .
+        env:
+          TARGET: ${{ matrix.target }}
 
       - name: Check image
         run: scripts/check-image.sh seizu-sandbox:ci

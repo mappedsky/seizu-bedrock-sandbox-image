@@ -1,4 +1,4 @@
 repository: https://github.com/mappedsky/seizu
-commit: unreleased (branch bedrock-sandbox-provider, before merge)
+commit: d7b2298161d8eb2fdaf253be029a482e2b406fe3
 sandbox_image_conformance.py: scripts/sandbox_image_conformance.py
 sandbox-protocol-v1.json: schema/sandbox-protocol-v1.json

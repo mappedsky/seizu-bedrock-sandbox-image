@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Check that a workspace outlives its container, as a stopped AgentCore session's does.
 
-``write`` leaves a marker, a file and Python state in a running image; after the
-container is replaced by a new one on the same volume, ``verify`` checks the
-marker and file came back and the interpreter state did not. ``logs`` checks a
-saved container log never carried the data the other steps sent.
+``write`` leaves a marker, a file and Python state in a running image, and runs
+an ``exec`` command whose env carries the sentinel; after the container is
+replaced by a new one on the same volume, ``verify`` checks the marker and file
+came back and the interpreter state did not. ``logs`` checks a saved container
+log never carried the data the other steps sent, credentials included.
 
 Standard library only.
 """
@@ -42,6 +43,13 @@ def write(url: str) -> None:
     content = base64.b64encode(SENTINEL.encode()).decode()
     call(url, "write_file", {"path": "/home/user/persist/kept.txt", "content_b64": content})
     call(url, "run_python", {"code": f"lost = {SENTINEL!r}\nprint(lost)"})
+    # A credential reaches one command through its env; it must reach no log.
+    call(url, "exec_start", {"id": "persist", "command": 'echo "$TOKEN"', "env": {"TOKEN": SENTINEL}})
+    offset, done = 0, False
+    while not done:
+        read = call(url, "exec_read", {"id": "persist", "offset": offset, "wait_seconds": 5})
+        offset, done = read["next_offset"], read["done"]
+    call(url, "exec_kill", {"id": "persist"})
 
 
 def verify(url: str) -> None:

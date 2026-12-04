@@ -1,0 +1,10 @@
+{
+  "name": "seizu-sandbox-agent-clis",
+  "private": true,
+  "description": "The coding-agent CLIs baked into the agent image. Installed with npm ci from package-lock.json.",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.330",
+    "@openai/codex": "0.172.0",
+    "opencode-ai": "1.19.6"
+  }
+}
