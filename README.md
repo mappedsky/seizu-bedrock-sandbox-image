@@ -35,7 +35,7 @@ of a turn, its files persist and its interpreter does not.
 
 ## The agent image
 
-Seizu's CVE remediation runs a coding agent (Claude Code or opencode) in a
+Seizu's CVE remediation runs a coding agent (Claude Code, Codex or opencode) in a
 sandbox of its own, on a second AgentCore runtime with internet access and no
 workspace storage. That sandbox needs tools the chat sandbox does not, and its
 user cannot install them, so they come in a second image built from the same
@@ -50,14 +50,16 @@ with these added:
 | Node.js and `npm` | 26.13.1 (LTS) | Release tarball, SHA-256 |
 | `uv` | 0.13.8 | Image digest, as in the chat image |
 | `claude` (Claude Code) | 2.1.330 | `agent/package-lock.json` integrity hashes |
+| `codex` (Codex CLI) | 0.172.0 | `agent/package-lock.json` integrity hashes |
 | `opencode` | 1.19.6 | `agent/package-lock.json` integrity hashes |
 
 The CLIs are root-owned and their self-updates are off
-(`DISABLE_AUTOUPDATER`, `OPENCODE_DISABLE_AUTOUPDATE`), so a session runs the
-versions the image was built with. Seizu's install step finds `gh` and the CLI
-already present and installs nothing, so `REMEDIATION_GH_VERSION` does not
-apply. The image is several times the chat image's size, almost all of it the
-two CLIs' native binaries.
+(`DISABLE_AUTOUPDATER`, `OPENCODE_DISABLE_AUTOUPDATE`; Codex, installed from
+npm, does not update itself), so a session runs the versions the image was
+built with. Seizu's install step finds `gh` and the CLI already present and
+installs nothing, so `REMEDIATION_GH_VERSION` does not apply. The image is
+several times the chat image's size, almost all of it the CLIs' native
+binaries.
 
 A repository whose tests need another toolchain (Go, a JDK, a different
 Python) needs it in the image too: build your own image `FROM` this one,
@@ -171,8 +173,9 @@ runs with.
   tarballs by SHA-256, the CLIs by the lockfile's integrity hashes, and git from
   a dated Debian snapshot at an exact version.
 - **The agent image runs third-party code at build time.** `npm ci` runs the
-  CLIs' install scripts, which copy each package's native binary into place;
-  they run in the build only, from the locked packages.
+  install scripts of Claude Code and opencode, which copy each package's native
+  binary into place; they run in the build only, from the locked packages.
+  Codex has none: its binary is a locked platform package.
 
 Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 

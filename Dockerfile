@@ -6,7 +6,7 @@
 #            image and uv by digest, Python packages by hash from uv.lock.
 #            Nothing is installed from apt.
 #   agent    The sandbox plus what Seizu's coding agent runs: git, gh, Node.js
-#            with npm, uv, and the claude and opencode CLIs. Release tarballs
+#            with npm, uv, and the claude, codex and opencode CLIs. Release tarballs
 #            are pinned by SHA-256, the CLIs by integrity hash from
 #            agent/package-lock.json, and git by a dated Debian snapshot.
 
@@ -127,15 +127,18 @@ ENV DISABLE_AUTOUPDATER=1 \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
     NPM_CONFIG_UPDATE_NOTIFIER=false
 
-# The CLIs, exactly as agent/package-lock.json records them. Their install
-# scripts copy each package's native binary for this platform into place. They
+# The CLIs, exactly as agent/package-lock.json records them. Each one's native
+# binary for this platform comes from a platform package: codex's is an
+# optional dependency, and the other two copy theirs into place from install
+# scripts. They
 # are linked into /usr/local/bin, which every shell's PATH keeps, login shells
 # included. $HOME is root's for the install, or npm and the install scripts
 # would write into the workspace.
 COPY agent/package.json agent/package-lock.json /opt/seizu-agent/
 RUN --mount=type=tmpfs,target=/root \
     HOME=/root npm ci --prefix /opt/seizu-agent --omit=dev --no-audit --no-fund --loglevel=warn \
- && ln -s /opt/seizu-agent/node_modules/.bin/claude /opt/seizu-agent/node_modules/.bin/opencode /usr/local/bin/
+ && ln -s /opt/seizu-agent/node_modules/.bin/claude /opt/seizu-agent/node_modules/.bin/codex \
+        /opt/seizu-agent/node_modules/.bin/opencode /usr/local/bin/
 
 USER 1000:1000
 
@@ -145,7 +148,7 @@ USER 1000:1000
 RUN --mount=type=tmpfs,target=/tmp \
     export HOME=/tmp/home \
     && git --version && gh --version && node --version && npm --version \
-    && uv --version && claude --version && opencode --version \
+    && uv --version && claude --version && codex --version && opencode --version \
     && test -z "$(ls -A /mnt/workspace)"
 
 LABEL com.mappedsky.seizu.sandbox-variant="agent"

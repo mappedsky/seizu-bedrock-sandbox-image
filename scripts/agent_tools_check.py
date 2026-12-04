@@ -17,7 +17,7 @@ import urllib.request
 from typing import Any
 
 PROTOCOL = "seizu-sandbox/1"
-TOOLS = ["git", "gh", "node", "npm", "uv", "claude", "opencode"]
+TOOLS = ["git", "gh", "node", "npm", "uv", "claude", "codex", "opencode"]
 SCRIPT = "\n".join(
     [
         "set -eu",
@@ -28,8 +28,9 @@ SCRIPT = "\n".join(
         'echo "npm $(npm --version)"',
         "uv --version",
         "claude --version",
+        "codex --version",
         'echo "opencode $(opencode --version)"',
-        'for cli in claude opencode; do bin="$(readlink -f "$(command -v "$cli")")";'
+        'for cli in claude codex opencode; do bin="$(readlink -f "$(command -v "$cli")")";'
         ' if [ -w "$bin" ]; then echo "$cli is writable by $(id -u)"; exit 1; fi; done',
     ]
 )
