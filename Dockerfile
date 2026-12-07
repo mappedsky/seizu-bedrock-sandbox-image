@@ -37,7 +37,7 @@ FROM gh-${TARGETARCH} AS gh
 
 # -- sandbox -------------------------------------------------------------------
 
-FROM python:3.13-slim-trixie@sha256:1b5c0692836eae9b028cc352d7146872f36939aa1fb0de24d3ef6df307b956c9 AS sandbox
+FROM python:3.15-slim-trixie@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS sandbox
 
 # The libraries sandboxed code can import (the `sandbox` group in
 # pyproject.toml), wheels only, each checked against its hash in uv.lock. uv is
