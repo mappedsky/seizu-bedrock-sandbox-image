@@ -82,7 +82,7 @@ class Config:
     max_exec_commands: int = 64
 
     @classmethod
-    def from_env(cls) -> "Config":
+    def from_env(cls) -> Config:
         base = cls()
         return cls(
             home=Path(os.environ.get("SEIZU_SANDBOX_HOME", str(base.home))),
@@ -167,7 +167,7 @@ class _Capture(threading.Thread):
                     room = max(self.cap - len(self.kept), 0)
                     self.kept += chunk[:room]
                     self.dropped += len(chunk) - min(room, len(chunk))
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
 
     def text(self) -> str:
@@ -234,7 +234,7 @@ class ExecCommand:
                         self._write(kept)
                     self._dropped += len(chunk) - len(kept)
                     self._cond.notify_all()
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
         finally:
             with self._cond:
