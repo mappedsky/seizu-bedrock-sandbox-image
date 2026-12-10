@@ -4,7 +4,7 @@ version = "0.0.0"
 description = "A seizu-sandbox/1 container image for Amazon Bedrock AgentCore Runtime"
 license = "Apache-2.0"
 # The image's interpreter; keep in step with the Dockerfile's base image.
-requires-python = ">=3.13,<3.14"
+requires-python = ">=3.15,<3.16"
 dependencies = []
 
 [dependency-groups]
@@ -39,7 +39,7 @@ exclude-newer = "7 days"
 
 [tool.ruff]
 line-length = 120
-target-version = "py313"
+target-version = "py315"
 extend-exclude = ["conformance"]
 
 [tool.ruff.lint]
@@ -50,7 +50,7 @@ ignore = ["E203", "E701"]
 "tests/**" = ["S101", "S603", "S607"]
 
 [tool.mypy]
-python_version = "3.13"
+python_version = "3.15"
 strict = true
 files = ["sandbox", "tests", "scripts"]
 mypy_path = ["sandbox", "conformance"]

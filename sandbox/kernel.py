@@ -170,7 +170,7 @@ def main() -> None:
         for line in commands:
             try:
                 code = json.loads(line)["code"]
-            except (ValueError, KeyError, TypeError):
+            except ValueError, KeyError, TypeError:
                 reply: dict[str, Any] = {"error": {"name": "ProtocolError", "value": "malformed cell", "traceback": ""}}
             else:
                 reply = kernel.run_cell(code)

@@ -19,7 +19,7 @@ schema and checker this image is tested against.
 | | |
 |---|---|
 | Platforms | `linux/arm64` (what AgentCore Runtime runs) and `linux/amd64` (for running it locally) |
-| Base | `python:3.13-slim-trixie`, pinned by digest |
+| Base | `python:3.15-slim-trixie`, pinned by digest |
 | Python libraries | `pandas`, `numpy`, `scipy`, `matplotlib` (Agg backend), `requests`, `pyyaml`, `openpyxl`, `tabulate`, and their dependencies — wheels only, installed from `uv.lock` with their hashes checked |
 | System packages | None beyond the base image |
 | User | `1000:1000`, non-root |

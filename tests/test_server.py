@@ -233,10 +233,10 @@ def test_exec_start_rejects_malformed_args(running: Running, args: dict[str, Any
 
 
 def test_exec_env_values_are_never_echoed_in_errors(running: Running) -> None:
-    sentinel = "ghp_should_never_appear"
-    response = running.call("exec_start", {"id": "a", "command": "true", "env": {"TOKEN": sentinel + "\0"}})
+    marker = "ghp_should_never_appear"
+    response = running.call("exec_start", {"id": "a", "command": "true", "env": {"TOKEN": marker + "\0"}})
     assert response["error"]["code"] == "invalid_args"
-    assert sentinel not in json.dumps(response)
+    assert marker not in json.dumps(response)
 
 
 @pytest.mark.parametrize(
@@ -285,14 +285,14 @@ def test_stopping_the_sandbox_kills_its_commands(running: Running, tmp_path: Pat
 
 
 def test_logs_never_carry_exec_env_commands_or_output(running: Running, caplog: pytest.LogCaptureFixture) -> None:
-    sentinel = "ghp_s3ntinel_token"
+    marker = "ghp_s3ntinel_token"
     caplog.set_level("DEBUG")
-    _exec(running, "secret", 'echo "$GH_TOKEN"; echo s3ntinel-output', env={"GH_TOKEN": sentinel})
+    _exec(running, "secret", 'echo "$GH_TOKEN"; echo s3ntinel-output', env={"GH_TOKEN": marker})
     output, _, _ = _drain(running, "secret")
-    assert sentinel.encode() in output
+    assert marker.encode() in output
     running.result("exec_kill", {"id": "secret"})
     assert "op=exec_start outcome=ok" in caplog.text
-    assert sentinel not in caplog.text and "s3ntinel-output" not in caplog.text
+    assert marker not in caplog.text and "s3ntinel-output" not in caplog.text
 
 
 # -- files ------------------------------------------------------------------------------------
@@ -359,13 +359,13 @@ def test_oversized_request(start: Callable[..., Running]) -> None:
 
 
 def test_logs_never_carry_arguments_or_output(running: Running, caplog: pytest.LogCaptureFixture) -> None:
-    sentinel = "s3ntinel-value-in-code"
+    marker = "s3ntinel-value-in-code"
     caplog.set_level("DEBUG")
-    running.result("run_python", {"code": f"print({sentinel!r})"})
-    running.result("write_file", {"path": "f", "content_b64": base64.b64encode(sentinel.encode()).decode()})
-    running.call("no_such_op", {"x": sentinel})
+    running.result("run_python", {"code": f"print({marker!r})"})
+    running.result("write_file", {"path": "f", "content_b64": base64.b64encode(marker.encode()).decode()})
+    running.call("no_such_op", {"x": marker})
     assert "op=run_python outcome=ok" in caplog.text
-    assert sentinel not in caplog.text
+    assert marker not in caplog.text
 
 
 def test_ping_timestamp_moves_only_with_the_status(running: Running) -> None:
